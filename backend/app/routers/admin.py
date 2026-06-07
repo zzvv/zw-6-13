@@ -32,21 +32,6 @@ def check_schedule_conflict(db: Session, worker_id: int, order: Order, service: 
         func.date(WorkerSchedule.work_date) == target_date
     ).all()
 
-    unavailable_schedules = []
-    out_of_range_schedules = []
-    for s in schedules:
-        s_h, s_m = parse_time_str(s.start_time)
-        e_h, e_m = parse_time_str(s.end_time)
-        sched_start = datetime.combine(target_date, datetime.min.time()).replace(hour=s_h, minute=s_m)
-        sched_end = datetime.combine(target_date, datetime.min.time()).replace(hour=e_h, minute=e_m)
-
-        if not s.is_available:
-            if start_dt < sched_end and end_dt > sched_start:
-                unavailable_schedules.append(s)
-        else:
-            if not (start_dt >= sched_start and end_dt <= sched_end):
-                out_of_range_schedules.append(s)
-
     active_statuses = ["assigned", "accepted", "in_service"]
     conflicting_orders = []
     all_worker_orders = db.query(Order).filter(
@@ -61,41 +46,76 @@ def check_schedule_conflict(db: Session, worker_id: int, order: Order, service: 
         if start_dt < wo_end and end_dt > wo_start:
             conflicting_orders.append(wo)
 
-    has_conflict = False
-    conflict_type = None
-    message = "该家政人员在该时间段可用"
-
     if conflicting_orders:
-        has_conflict = True
-        conflict_type = "order_overlap"
         times = []
         for co in conflicting_orders:
             co_svc = db.query(Service).filter(Service.id == co.service_id).first()
             co_start, co_end = get_order_time_range(co, co_svc)
             times.append(f"{co_start.strftime('%H:%M')}-{co_end.strftime('%H:%M')}")
-        message = f"该家政人员已有其他订单排班冲突: {', '.join(times)}"
-    elif unavailable_schedules:
-        has_conflict = True
-        conflict_type = "unavailable"
+        return {
+            "has_conflict": True,
+            "conflict_type": "order_overlap",
+            "message": f"该家政人员已有其他订单排班冲突: {', '.join(times)}",
+            "schedules": schedules,
+            "conflicting_orders": conflicting_orders
+        }
+
+    overlapping_unavailable = []
+    covering_available = []
+    available_schedules = []
+
+    for s in schedules:
+        s_h, s_m = parse_time_str(s.start_time)
+        e_h, e_m = parse_time_str(s.end_time)
+        sched_start = datetime.combine(target_date, datetime.min.time()).replace(hour=s_h, minute=s_m)
+        sched_end = datetime.combine(target_date, datetime.min.time()).replace(hour=e_h, minute=e_m)
+
+        if not s.is_available:
+            if start_dt < sched_end and end_dt > sched_start:
+                overlapping_unavailable.append(s)
+        else:
+            available_schedules.append(s)
+            if start_dt >= sched_start and end_dt <= sched_end:
+                covering_available.append(s)
+
+    if overlapping_unavailable:
         times = []
-        for us in unavailable_schedules:
+        for us in overlapping_unavailable:
             times.append(f"{us.start_time}-{us.end_time}")
-        message = f"该家政人员在该时间段已标记为不可用: {', '.join(times)}"
-    elif schedules and out_of_range_schedules:
-        all_unavailable = all(not s.is_available for s in schedules)
-        all_out_of_range = len(out_of_range_schedules) == len(schedules)
-        if all_out_of_range:
-            has_conflict = True
-            conflict_type = "out_of_range"
-            times = []
-            for s in schedules:
-                times.append(f"{s.start_time}-{s.end_time}")
-            message = f"订单服务时间不在家政人员工作时间段内，可用时间: {', '.join(times)}"
+        return {
+            "has_conflict": True,
+            "conflict_type": "unavailable",
+            "message": f"该家政人员在该时间段已标记为不可用（休息）: {', '.join(times)}",
+            "schedules": schedules,
+            "conflicting_orders": conflicting_orders
+        }
+
+    if schedules:
+        if not covering_available:
+            if available_schedules:
+                times = []
+                for s in available_schedules:
+                    times.append(f"{s.start_time}-{s.end_time}")
+                return {
+                    "has_conflict": True,
+                    "conflict_type": "out_of_range",
+                    "message": f"订单服务时间不在家政人员可用工作时间段内，可用时间: {', '.join(times)}",
+                    "schedules": schedules,
+                    "conflicting_orders": conflicting_orders
+                }
+            else:
+                return {
+                    "has_conflict": True,
+                    "conflict_type": "unavailable",
+                    "message": "该家政人员当天无可用排班时段",
+                    "schedules": schedules,
+                    "conflicting_orders": conflicting_orders
+                }
 
     return {
-        "has_conflict": has_conflict,
-        "conflict_type": conflict_type,
-        "message": message,
+        "has_conflict": False,
+        "conflict_type": None,
+        "message": "该家政人员在该时间段可用",
         "schedules": schedules,
         "conflicting_orders": conflicting_orders
     }
