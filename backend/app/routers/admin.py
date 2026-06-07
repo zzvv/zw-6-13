@@ -1,14 +1,104 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from sqlalchemy import func
-from datetime import datetime, timedelta
-from typing import List
+from sqlalchemy import func, and_, or_
+from datetime import datetime, timedelta, date
+from typing import List, Optional
 from app.core.database import get_db
 from app.dependencies import require_role
 from app.models import User, WorkerProfile, ServiceCategory, Service, Order, WorkerSchedule
-from app.schemas import CategoryBase, CategoryOut, ServiceBase, ServiceOut, StatsOut
+from app.schemas import CategoryBase, CategoryOut, ServiceBase, ServiceOut, StatsOut, WorkerAvailabilityOut, ScheduleConflictOut
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
+
+
+def parse_time_str(time_str: str) -> tuple:
+    parts = time_str.split(":")
+    return int(parts[0]), int(parts[1])
+
+
+def get_order_time_range(order: Order, service: Service) -> tuple:
+    start_dt = order.service_date
+    duration_minutes = service.duration if service and service.duration else 60
+    end_dt = start_dt + timedelta(minutes=duration_minutes)
+    return start_dt, end_dt
+
+
+def check_schedule_conflict(db: Session, worker_id: int, order: Order, service: Service) -> dict:
+    start_dt, end_dt = get_order_time_range(order, service)
+    target_date = start_dt.date()
+
+    schedules = db.query(WorkerSchedule).filter(
+        WorkerSchedule.worker_id == worker_id,
+        func.date(WorkerSchedule.work_date) == target_date
+    ).all()
+
+    unavailable_schedules = []
+    out_of_range_schedules = []
+    for s in schedules:
+        s_h, s_m = parse_time_str(s.start_time)
+        e_h, e_m = parse_time_str(s.end_time)
+        sched_start = datetime.combine(target_date, datetime.min.time()).replace(hour=s_h, minute=s_m)
+        sched_end = datetime.combine(target_date, datetime.min.time()).replace(hour=e_h, minute=e_m)
+
+        if not s.is_available:
+            if start_dt < sched_end and end_dt > sched_start:
+                unavailable_schedules.append(s)
+        else:
+            if not (start_dt >= sched_start and end_dt <= sched_end):
+                out_of_range_schedules.append(s)
+
+    active_statuses = ["assigned", "accepted", "in_service"]
+    conflicting_orders = []
+    all_worker_orders = db.query(Order).filter(
+        Order.worker_id == worker_id,
+        Order.status.in_(active_statuses),
+        Order.id != order.id
+    ).all()
+
+    for wo in all_worker_orders:
+        wo_service = db.query(Service).filter(Service.id == wo.service_id).first()
+        wo_start, wo_end = get_order_time_range(wo, wo_service)
+        if start_dt < wo_end and end_dt > wo_start:
+            conflicting_orders.append(wo)
+
+    has_conflict = False
+    conflict_type = None
+    message = "该家政人员在该时间段可用"
+
+    if conflicting_orders:
+        has_conflict = True
+        conflict_type = "order_overlap"
+        times = []
+        for co in conflicting_orders:
+            co_svc = db.query(Service).filter(Service.id == co.service_id).first()
+            co_start, co_end = get_order_time_range(co, co_svc)
+            times.append(f"{co_start.strftime('%H:%M')}-{co_end.strftime('%H:%M')}")
+        message = f"该家政人员已有其他订单排班冲突: {', '.join(times)}"
+    elif unavailable_schedules:
+        has_conflict = True
+        conflict_type = "unavailable"
+        times = []
+        for us in unavailable_schedules:
+            times.append(f"{us.start_time}-{us.end_time}")
+        message = f"该家政人员在该时间段已标记为不可用: {', '.join(times)}"
+    elif schedules and out_of_range_schedules:
+        all_unavailable = all(not s.is_available for s in schedules)
+        all_out_of_range = len(out_of_range_schedules) == len(schedules)
+        if all_out_of_range:
+            has_conflict = True
+            conflict_type = "out_of_range"
+            times = []
+            for s in schedules:
+                times.append(f"{s.start_time}-{s.end_time}")
+            message = f"订单服务时间不在家政人员工作时间段内，可用时间: {', '.join(times)}"
+
+    return {
+        "has_conflict": has_conflict,
+        "conflict_type": conflict_type,
+        "message": message,
+        "schedules": schedules,
+        "conflicting_orders": conflicting_orders
+    }
 
 @router.get("/stats", response_model=StatsOut)
 def stats(db: Session = Depends(get_db), _=Depends(require_role("admin"))):
@@ -61,11 +151,43 @@ def list_orders(status: str = None, db: Session = Depends(get_db), _=Depends(req
     orders = q.order_by(Order.created_at.desc()).all()
     return [{"id": o.id, "order_no": o.order_no, "status": o.status, "address": o.address, "service_date": o.service_date, "created_at": o.created_at, "customer_id": o.customer_id, "worker_id": o.worker_id} for o in orders]
 
+@router.get("/orders/{oid}/worker-availability", response_model=List[WorkerAvailabilityOut])
+def check_workers_availability(oid: int, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
+    order = db.query(Order).filter(Order.id == oid).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    service = db.query(Service).filter(Service.id == order.service_id).first()
+
+    workers = db.query(User).filter(User.role == "worker", User.is_active == True).all()
+    result = []
+    for w in workers:
+        profile = db.query(WorkerProfile).filter(WorkerProfile.user_id == w.id).first()
+        if profile and profile.status != "approved":
+            continue
+        conflict = check_schedule_conflict(db, w.id, order, service)
+        result.append({
+            "worker_id": w.id,
+            "worker_name": w.real_name or w.username,
+            "has_conflict": conflict["has_conflict"],
+            "conflict_type": conflict["conflict_type"],
+            "message": conflict["message"],
+            "schedules": conflict["schedules"],
+            "conflicting_orders": conflict["conflicting_orders"]
+        })
+    return result
+
+
 @router.post("/orders/{oid}/assign", response_model=dict)
 def assign_order(oid: int, worker_id: int, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
     order = db.query(Order).filter(Order.id == oid).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    service = db.query(Service).filter(Service.id == order.service_id).first()
+
+    conflict = check_schedule_conflict(db, worker_id, order, service)
+    if conflict["has_conflict"]:
+        raise HTTPException(status_code=400, detail=conflict["message"])
+
     order.worker_id = worker_id
     order.status = "assigned"
     db.commit()

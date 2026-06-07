@@ -122,6 +122,22 @@ class ScheduleOut(ScheduleBase):
     class Config:
         from_attributes = True
 
+class ScheduleConflictOut(BaseModel):
+    has_conflict: bool
+    conflict_type: Optional[str] = None
+    message: str
+    schedules: List[ScheduleOut] = []
+    conflicting_orders: List[OrderOut] = []
+
+class WorkerAvailabilityOut(BaseModel):
+    worker_id: int
+    worker_name: Optional[str] = None
+    has_conflict: bool
+    conflict_type: Optional[str] = None
+    message: str
+    schedules: List[ScheduleOut] = []
+    conflicting_orders: List[OrderOut] = []
+
 class StatsOut(BaseModel):
     customer_count: int
     worker_count: int
